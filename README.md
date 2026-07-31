@@ -35,8 +35,8 @@ verification even when secure boot is not enabled.
 
 ## Steps to reproduce
 
-My tests were done on a fresh FRDM i.MX 93 development board with a MacOS host. Results were
-replicated on a 2nd host + board.
+My tests were done on a fresh FRDM i.MX 93 development board with both Mac and Linux hosts. Results
+were replicated on a 2nd board with a 2nd Mac.
 
 I've included a demo program that reproduces the issue. There's a host-side script
 (`corrupt_sdp.py`) that sends a container of specially-patterned images (`probe.bin`) to the device
@@ -114,6 +114,9 @@ No privilege needed on macOS. On Linux the data path is hidraw, so run as root o
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="014e", MODE="0666"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="014e", MODE="0666"
 ```
+
+To open the SPL serial port, you might also need to add yourself to the `tty` or `dialout` groups
+depending what group your Linux distro assigns to new USB serial ports.
 
 **Make sure nothing else on the machine is enumerating USB during the control arm** - any IDE or
 device-monitoring daemon that polls will inject requests of its own. A 10-second packet capture on the
