@@ -1,0 +1,268 @@
+diff --git a/common/spl/spl_imx_container.c b/common/spl/spl_imx_container.c
+index 2ff1705af31..5a35a784631 100644
+--- a/common/spl/spl_imx_container.c
++++ b/common/spl/spl_imx_container.c
+@@ -11,6 +11,7 @@
+ #include <mapmem.h>
+ #include <spl.h>
+ #include <cpu_func.h>
++#include <asm/system.h>	/* wfi(), for the SPL_PROBE_HALT spin */
+ #ifdef CONFIG_AHAB_BOOT
+ #include <asm/mach-imx/ahab.h>
+ #endif
+@@ -18,6 +19,7 @@
+ #define IMG_TYPE_RECOVERY		0x09
+ #endif
+ #include <u-boot/lz4.h>
++#include <u-boot/sha512.h>
+ #ifdef CONFIG_IMX_TRUSTY_OS
+ #define TEE_DEST_SIZE   0x04000000
+ #define LZ4_MAGIC_NUM	0x184D2204
+@@ -39,6 +41,215 @@ void __weak arch_spl_load_configure(struct spl_image_info *spl_image)
+ 	return;
+ }
+ 
++/*
++ * Stop in SPL once every container image has been verified, instead of handing off.
++ *
++ * For this reproducer the per-image verdicts are the entire result and they are all printed below,
++ * so handing off afterwards only adds noise and requires a second-stage image to jump to. Halting
++ * also gives an unambiguous end-of-output marker. Set to 0 to restore normal booting; nothing else
++ * in this patch changes the boot flow.
++ */
++#define SPL_PROBE_HALT 1
++
++/* How many of a damaged image's wrong words to print, with offset and raw value. */
++#define ODD_WORDS_REPORTED 8
++
++static unsigned int spl_probe_ok;
++static unsigned int spl_probe_bad;
++
++static void print_sha384(const char *label, const u8 *digest)
++{
++	int i;
++
++	printf("    %s ", label);
++	for (i = 0; i < SHA384_SUM_LEN; i++)
++		printf("%02x", digest[i]);
++	printf("\n");
++}
++
++/*
++ * Probe images fill every 8-byte word with a value naming its own position:
++ *
++ *   high 32 bits: 0x5241 tag, then the image's index in the container
++ *   low  32 bits: the byte offset within the image, XOR-mixed with that index
++ *
++ * The mixing is what makes a damaged word classifiable. Without it, adjacent images differ in
++ * exactly one byte, so "this region was copied from another image" and "one byte per word is wrong"
++ * produce identical output.
++ */
++#define RAMP_TAG		0x5241
++#define RAMP_MIX		0x9E3779B9U
++
++static inline u64 ramp_word(u32 index, u32 offset)
++{
++	u32 hi = (RAMP_TAG << 16) | index;
++	u32 lo = offset ^ (index * RAMP_MIX);
++
++	return ((u64)hi << 32) | lo;
++}
++
++/* How a wrong word decodes. */
++enum ramp_class {
++	RC_ZERO,	/* all zero - never written */
++	RC_COPY,	/* a valid word from another image, same offset - a clean displacement */
++	RC_SHIFTED,	/* a valid word, but from a different offset */
++	RC_GARBLED,	/* right tag, but the offset does not decode - byte-level corruption */
++	RC_FOREIGN,	/* not a probe word at all - content that was never in the stream */
++	RC_NCLASS
++};
++
++static const char * const ramp_class_name[RC_NCLASS] = {
++	"zero", "copy", "shifted", "garbled", "foreign"
++};
++
++static enum ramp_class ramp_classify(u64 actual, u32 own_offset, ulong size)
++{
++	u32 hi = (u32)(actual >> 32);
++	u32 off;
++
++	if (!actual)
++		return RC_ZERO;
++	if ((hi >> 16) != RAMP_TAG)
++		return RC_FOREIGN;
++
++	off = (u32)actual ^ ((hi & 0xffff) * RAMP_MIX);
++
++	/* A real probe word sits at an 8-aligned offset inside its own image. */
++	if ((off & 7) || off >= size)
++		return RC_GARBLED;
++
++	return off == own_offset ? RC_COPY : RC_SHIFTED;
++}
++
++/*
++ * Report where a damaged image differs and what replaced it.
++ *
++ * Scans every word rather than stopping early: the extent is the measurement, and the raw values
++ * are what identify the foreign content.
++ */
++static void dump_ramp_damage(int image_index, const void *src, ulong size)
++{
++	const u64 *words = src;
++	ulong nwords = size / sizeof(u64);
++	ulong counts[RC_NCLASS] = { 0 };
++	ulong first_bad = 0, last_bad = 0, nbad = 0;
++	ulong odd_off[ODD_WORDS_REPORTED];
++	u64 odd_val[ODD_WORDS_REPORTED];
++	enum ramp_class odd_cls[ODD_WORDS_REPORTED];
++	ulong nodd = 0;
++	ulong w, k;
++
++	for (w = 0; w < nwords; w++) {
++		u32 own = (u32)(w * 8);
++		u64 actual = words[w];
++		enum ramp_class c;
++
++		if (actual == ramp_word(image_index, own))
++			continue;
++
++		c = ramp_classify(actual, own, size);
++
++		/* Not a probe image at all: say nothing rather than report every word. */
++		if (!nbad && c == RC_FOREIGN && w == 0)
++			return;
++
++		counts[c]++;
++		if (!nbad)
++			first_bad = own;
++		last_bad = own;
++		nbad++;
++
++		if (nodd < ODD_WORDS_REPORTED) {
++			odd_off[nodd] = own;
++			odd_val[nodd] = actual;
++			odd_cls[nodd] = c;
++			nodd++;
++		}
++	}
++
++	if (!nbad)
++		return;
++
++	printf("    RAMP-EXTENT image%d: %lu of %lu words bad, offsets 0x%lx..0x%lx (span %lu bytes)\n",
++	       image_index, nbad, nwords, first_bad, last_bad, last_bad - first_bad + 8);
++	printf("    RAMP-CLASS  image%d: zero %lu copy %lu shifted %lu garbled %lu foreign %lu\n",
++	       image_index, counts[RC_ZERO], counts[RC_COPY], counts[RC_SHIFTED],
++	       counts[RC_GARBLED], counts[RC_FOREIGN]);
++	for (k = 0; k < nodd; k++)
++		printf("      off 0x%lx  got 0x%016lx  want 0x%016lx  %s\n",
++		       odd_off[k], (ulong)odd_val[k],
++		       (ulong)ramp_word(image_index, (u32)odd_off[k]),
++		       ramp_class_name[odd_cls[k]]);
++}
++
++/*
++ * Verify a loaded image against the SHA-384 the container already carries for it.
++ *
++ * The container stores a per-image hash (struct boot_img_t::hash) that imx-mkimage populates and
++ * that nothing checks unless CONFIG_AHAB_BOOT is set. Checking it anyway costs one SHA-384 and
++ * turns a silently damaged load into a named failure.
++ *
++ * On mismatch the *source* is hashed too - the bytes in the ROM's download buffer that the copy read
++ * from. That is the question worth answering: if the source already fails, the data was wrong before
++ * SPL touched it, which on a serial download means the boot ROM's USB DMA delivered it wrong.
++ */
++static void spl_container_verify_image(struct boot_img_t *img, int image_index, void *buf,
++				       ulong offset)
++{
++	u8 digest[SHA384_SUM_LEN];
++	u8 src_digest[SHA384_SUM_LEN];
++	bool zero_hash = true;
++	int i;
++
++	/* A container built without hashes has them zeroed; nothing to check against. */
++	for (i = 0; i < SHA384_SUM_LEN; i++) {
++		if (img->hash[i]) {
++			zero_hash = false;
++			break;
++		}
++	}
++	if (zero_hash) {
++		printf("SPL: image%d carries no hash, integrity NOT verified\n", image_index);
++		return;
++	}
++
++	sha384_csum_wd((const unsigned char *)buf, img->size, digest, 0);
++	if (!memcmp(digest, img->hash, SHA384_SUM_LEN)) {
++		/*
++		 * Say so explicitly. Silence on success would make "verified" and "the check never
++		 * ran" look identical in the log.
++		 */
++		printf("SPL: image%d sha384 ok (dst 0x%lx size 0x%lx)\n",
++		       image_index, (ulong)img->dst, (ulong)img->size);
++		spl_probe_ok++;
++		return;
++	}
++
++	spl_probe_bad++;
++	printf("\n*** SPL: IMAGE%d HASH MISMATCH ***\n", image_index);
++	printf("    dst 0x%lx size 0x%lx - the image in DRAM is not the image that was built\n",
++	       (ulong)img->dst, (ulong)img->size);
++	print_sha384("container", img->hash);
++	print_sha384("loaded   ", digest);
++
++	/*
++	 * Invalidate before hashing the source. The ROM DMA'd this buffer behind the CPU's back with
++	 * the D-cache enabled, so a plain read could return a stale line and report the source bad
++	 * when DRAM is fine. This makes "SOURCE BAD" mean the bytes really are wrong in DRAM.
++	 */
++	invalidate_dcache_range(rounddown(offset, CONFIG_SYS_CACHELINE_SIZE),
++				roundup(offset + img->size, CONFIG_SYS_CACHELINE_SIZE));
++	sha384_csum_wd((const unsigned char *)offset, img->size, src_digest, 0);
++	printf("    src 0x%lx (invalidated before hashing)\n", offset);
++	print_sha384("source   ", src_digest);
++	printf("    => SOURCE %s, DESTINATION BAD\n",
++	       memcmp(src_digest, img->hash, SHA384_SUM_LEN) ? "BAD" : "ok");
++
++	/* Read the source, so this reports what the ROM delivered rather than what the copy did. */
++	dump_ramp_damage(image_index, (const void *)offset, img->size);
++	printf("\n");
++}
++
+ static struct boot_img_t *read_auth_image(struct spl_image_info *spl_image,
+ 					  struct spl_load_info *info,
+ 					  struct container_hdr *container,
+@@ -100,6 +311,8 @@ static struct boot_img_t *read_auth_image(struct spl_image_info *spl_image,
+ 		}
+ 	}
+ 
++	spl_container_verify_image(&images[image_index], image_index, buf, offset);
++
+ #ifdef CONFIG_AHAB_BOOT
+ 	flush_dcache_range((ulong)buf, (ulong)(buf + images[image_index].size - 1));
+ 	if (ahab_verify_cntr_image(&images[image_index], image_index))
+@@ -213,6 +426,22 @@ static int read_auth_container(struct spl_image_info *spl_image,
+ 		}
+ 	}
+ 
++	if (SPL_PROBE_HALT) {
++		/*
++		 * Every image has now been loaded and checked, so the measurement is complete. Print
++		 * one summary line and stop here rather than handing off - see SPL_PROBE_HALT above.
++		 *
++		 * This line is the harness's end-of-output marker, so it is printed unconditionally
++		 * and last. `ok + bad` should equal the container's image count; if it does not, some
++		 * image was neither verified nor reported and the boot must not be scored.
++		 */
++		printf("\nSPL: PROBE-COMPLETE images=%u ok=%u bad=%u\n",
++		       authhdr->num_images, spl_probe_ok, spl_probe_bad);
++		printf("SPL: halting here (SPL_PROBE_HALT); power-cycle for another trial\n");
++		for (;;)
++			wfi();
++	}
++
+ #if defined(CONFIG_SPL_BUILD) && defined(CONFIG_IMX_TRUSTY_OS)
+ 	/* Everything checks out, get the sw_version now. */
+ 	spl_image->rbindex = (uint64_t)container->sw_version;
