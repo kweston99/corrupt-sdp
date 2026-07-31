@@ -40,7 +40,7 @@ were replicated on a 2nd board with a 2nd Mac.
 
 I've included a demo program that reproduces the issue. There's a host-side script
 (`corrupt_sdp.py`) that sends a container of specially-patterned images (`probe.bin`) to the device
-while also issuing a configurable stream of descriptor requests over EPO. A modified SPL
+while also issuing a configurable stream of descriptor requests over EP0. A modified SPL
 (`spl/u-boot-spl-ddr.bin`) checks the integrity of the received images. While a hash is sufficient
 to detect corruption, the pattern in the image contents allows the SPL to report *which* bytes were
 damaged. The SPL stops after the integrity check and does not continue the boot process. The
